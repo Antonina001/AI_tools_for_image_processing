@@ -1,0 +1,185 @@
+import numpy as np
+import tensorflow as tf
+import matplotlib.pyplot as plt
+import cv2
+from skimage.restoration import denoise_tv_chambolle
+from google.colab import files
+from tensorflow.keras import layers, models
+
+class MNISTPreprocessingRecognizer:
+    def __init__(self, epochs=5, batch_size=128, seed=42):
+        self.epochs = epochs
+        self.batch_size = batch_size
+        self.seed = seed
+
+        np.random.seed(seed)
+        tf.random.set_seed(seed)
+
+        self.model = None
+        self.history = None
+        self.x_train = None
+        self.y_train = None
+        self.x_test = None
+        self.y_test = None
+
+    def load_data(self):
+        (x_train, y_train), (x_test, y_test) = tf.keras.datasets.mnist.load_data()
+
+        self.x_train = x_train.astype("float32") / 255.0
+        self.x_test = x_test.astype("float32") / 255.0
+        self.y_train = y_train
+        self.y_test = y_test
+
+    def build_model(self):
+        self.model = models.Sequential([
+            layers.Input(shape=(28, 28)),
+            layers.Flatten(),
+            layers.Dense(128, activation="relu"),
+            layers.Dropout(0.2),
+            layers.Dense(10, activation="softmax")
+        ])
+
+        self.model.compile(
+            optimizer="adam",
+            loss="sparse_categorical_crossentropy",
+            metrics=["accuracy"]
+        )
+
+    def train(self):
+        self.history = self.model.fit(
+            self.x_train,
+            self.y_train,
+            epochs=self.epochs,
+            batch_size=self.batch_size,
+            validation_data=(self.x_test, self.y_test),
+            verbose=1
+        )
+
+    def evaluate(self):
+        loss, acc = self.model.evaluate(self.x_test, self.y_test, verbose=0)
+        print("Test loss:", round(loss, 4))
+        print("Test accuracy:", round(acc, 4))
+
+    def process_image(self, img_gray, angle=0, rof_weight=0.1):
+        # 1. Якщо фон світлий, а цифра темна -> інвертуємо
+        if np.mean(img_gray) > 127:
+            img_gray = 255 - img_gray
+
+        # 2. ROF-очищення
+        img_float = img_gray.astype(np.float32) / 255.0
+        img_denoised = denoise_tv_chambolle(img_float, weight=rof_weight)
+        img_denoised = (img_denoised * 255).astype(np.uint8)
+
+        # 3. Автоматична бінаризація
+        _, thresh = cv2.threshold(
+            img_denoised, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )
+
+        # 4. Морфологічне очищення дрібного шуму
+        kernel = np.ones((3, 3), np.uint8)
+        thresh = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
+
+        # 5. Пошук контурів
+        contours, _ = cv2.findContours(
+            thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+
+        if contours:
+            # беремо найбільший контур
+            c = max(contours, key=cv2.contourArea)
+            x, y, w, h = cv2.boundingRect(c)
+
+            cropped = thresh[y:y+h, x:x+w]
+
+            # 6. Вписуємо в квадрат
+            max_dim = max(w, h)
+            square = np.zeros((max_dim, max_dim), dtype=np.uint8)
+
+            x_offset = (max_dim - w) // 2
+            y_offset = (max_dim - h) // 2
+            square[y_offset:y_offset+h, x_offset:x_offset+w] = cropped
+
+            # 7. Масштабування до 20x20
+            resized = cv2.resize(square, (20, 20), interpolation=cv2.INTER_AREA)
+
+            # 8. Додаємо поля до 28x28
+            img_28 = np.zeros((28, 28), dtype=np.uint8)
+            img_28[4:24, 4:24] = resized
+        else:
+            # якщо контурів не знайдено
+            img_28 = cv2.resize(thresh, (28, 28), interpolation=cv2.INTER_AREA)
+
+        # 9. Поворот
+        if angle != 0:
+            M = cv2.getRotationMatrix2D((14, 14), angle, 1.0)
+            img_28 = cv2.warpAffine(
+                img_28,
+                M,
+                (28, 28),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0
+            )
+
+        return img_28
+
+    def recognize_uploaded_images(self, angles=(-20, -10, 0, 10, 20), rof_weight=0.1):
+        uploaded = files.upload()
+
+        for filename in uploaded.keys():
+            data = np.frombuffer(uploaded[filename], dtype=np.uint8)
+            img = cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
+
+            best_conf = -1
+            best_res = None
+            best_angle = 0
+            best_img_28 = None
+
+            for angle in angles:
+                temp_img = self.process_image(img, angle=angle, rof_weight=rof_weight)
+
+                input_data = temp_img.astype("float32") / 255.0
+                input_data = np.expand_dims(input_data, axis=0)
+
+                predictions = self.model.predict(input_data, verbose=0)[0]
+                label = np.argmax(predictions)
+                confidence = np.max(predictions)
+
+                if confidence > best_conf:
+                    best_conf = confidence
+                    best_res = label
+                    best_angle = angle
+                    best_img_28 = temp_img
+
+            print("-" * 35)
+            print(f"Файл: {filename}")
+            print(f"Результат: це цифра {best_res}")
+            print(f"Впевненість: {best_conf * 100:.2f}%")
+            print(f"Найкращий кут: {best_angle}°")
+            print("-" * 35)
+
+            plt.figure(figsize=(8, 4))
+
+            plt.subplot(1, 2, 1)
+            plt.title("Оригінальне зображення")
+            plt.imshow(img, cmap="gray")
+            plt.axis("off")
+
+            plt.subplot(1, 2, 2)
+            plt.title(f"Підготовлене 28x28\nЦифра: {best_res}")
+            plt.imshow(best_img_28, cmap="gray")
+            plt.axis("off")
+
+            plt.tight_layout()
+            plt.show()
+
+model = MNISTPreprocessingRecognizer(epochs=10, batch_size=128, seed=42)
+model.load_data()
+model.build_model()
+model.model.summary()
+
+model.train()
+model.evaluate()
+
+model.recognize_uploaded_images()
+
