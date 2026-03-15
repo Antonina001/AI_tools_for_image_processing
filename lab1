@@ -1,0 +1,140 @@
+import numpy as np
+import tensorflow as tf
+import matplotlib.pyplot as plt
+from tensorflow.keras import layers, models
+
+class MNISTClassifier:
+    def __init__(self, epochs=5, batch_size=128, seed=42):
+        self.epochs = epochs
+        self.batch_size = batch_size
+        self.seed = seed
+
+        np.random.seed(seed)
+        tf.random.set_seed(seed)
+
+        self.model = None
+        self.history = None
+
+    def load_data(self):
+        (x_train, y_train), (x_test, y_test) = tf.keras.datasets.mnist.load_data()
+
+        self.x_train_img = x_train.copy()
+        self.x_test_img = x_test.copy()
+
+        self.x_train = x_train.astype("float32") / 255.0
+        self.x_test = x_test.astype("float32") / 255.0
+
+        self.y_train = y_train
+        self.y_test = y_test
+
+    def show_images(self, n=10):
+        plt.figure(figsize=(12, 3))
+        for i in range(n):
+            plt.subplot(1, n, i + 1)
+            plt.imshow(self.x_train_img[i], cmap="gray")
+            plt.title(self.y_train[i])
+            plt.axis("off")
+        plt.suptitle("Приклади зображень з набору даних MNIST")
+        plt.tight_layout()
+        plt.show()
+
+    def build_model(self):
+        self.model = models.Sequential([
+            layers.Input(shape=(28, 28)),
+            layers.Flatten(),
+            layers.Dense(128, activation="relu"),
+            layers.Dropout(0.2),
+            layers.Dense(10, activation="softmax")
+        ])
+
+        self.model.compile(
+            optimizer="adam",
+            loss="sparse_categorical_crossentropy",
+            metrics=["accuracy"]
+        )
+
+    def train(self):
+        self.history = self.model.fit(
+            self.x_train,
+            self.y_train,
+            epochs=self.epochs,
+            batch_size=self.batch_size,
+            validation_data=(self.x_test, self.y_test)
+        )
+
+    def evaluate(self):
+        loss, acc = self.model.evaluate(self.x_test, self.y_test, verbose=0)
+        print("\nРезультати на тестовій вибірці:")
+        print("Test loss:", loss)
+        print("Test accuracy:", acc)
+
+    def plot_loss(self):
+        plt.figure(figsize=(8, 5))
+        plt.plot(self.history.history["loss"], marker="o")
+        plt.plot(self.history.history["val_loss"], marker="o")
+        plt.title("Функція втрат по епохах")
+        plt.xlabel("Epoch")
+        plt.ylabel("Loss")
+        plt.legend(["train", "validation"])
+        plt.grid(True)
+        plt.show()
+
+    def plot_accuracy(self):
+        plt.figure(figsize=(8, 5))
+        plt.plot(self.history.history["accuracy"], marker="o")
+        plt.plot(self.history.history["val_accuracy"], marker="o")
+        plt.title("Точність по епохах")
+        plt.xlabel("Epoch")
+        plt.ylabel("Accuracy")
+        plt.legend(["train", "validation"])
+        plt.grid(True)
+        plt.show()
+
+    def predict_examples(self, n=10):
+        predictions = self.model.predict(self.x_test, verbose=0)
+        y_pred = np.argmax(predictions, axis=1)
+
+        correct = np.where(y_pred == self.y_test)[0]
+        incorrect = np.where(y_pred != self.y_test)[0]
+
+        print("Кількість правильних класифікацій:", len(correct))
+        print("Кількість неправильних класифікацій:", len(incorrect))
+
+        rng = np.random.default_rng(42)
+
+        if len(correct) > 0:
+            idx = rng.choice(correct, size=min(n, len(correct)), replace=False)
+            plt.figure(figsize=(12, 3))
+            for i, k in enumerate(idx):
+                plt.subplot(1, len(idx), i + 1)
+                plt.imshow(self.x_test_img[k], cmap="gray")
+                plt.title(f"T:{self.y_test[k]} P:{y_pred[k]}")
+                plt.axis("off")
+            plt.suptitle("Приклади правильних класифікацій")
+            plt.tight_layout()
+            plt.show()
+
+        if len(incorrect) > 0:
+            idx = rng.choice(incorrect, size=min(n, len(incorrect)), replace=False)
+            plt.figure(figsize=(12, 3))
+            for i, k in enumerate(idx):
+                plt.subplot(1, len(idx), i + 1)
+                plt.imshow(self.x_test_img[k], cmap="gray")
+                plt.title(f"T:{self.y_test[k]} P:{y_pred[k]}")
+                plt.axis("off")
+            plt.suptitle("Приклади неправильних класифікацій")
+            plt.tight_layout()
+            plt.show()
+
+model = MNISTClassifier(epochs=5, batch_size=128, seed=42)
+model.load_data()
+model.show_images()
+
+model.build_model()
+model.model.summary()
+model.train()
+model.evaluate()
+
+model.plot_loss()
+model.plot_accuracy()
+model.predict_examples()
