@@ -1,0 +1,280 @@
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+from google.colab import files
+
+
+# ==========================================================
+# 1. Клас для завантаження зображень
+# ==========================================================
+class ImageLoader:
+    def __init__(self):
+        self.images = []
+        self.filenames = []
+
+    def upload_images(self):
+        uploaded = files.upload()
+
+        for filename in uploaded.keys():
+            data = np.frombuffer(uploaded[filename], np.uint8)
+            img_bgr = cv2.imdecode(data, cv2.IMREAD_COLOR)
+
+            if img_bgr is None:
+                print(f"Не вдалося зчитати файл: {filename}")
+                continue
+
+            img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+            self.images.append(img_rgb)
+            self.filenames.append(filename)
+
+        print(f"Завантажено зображень: {len(self.images)}")
+        return self.images, self.filenames
+
+
+# ==========================================================
+# 2. Клас для виділення локальних ознак
+# ==========================================================
+class FeatureExtractor:
+    def __init__(self):
+        self.sift = cv2.SIFT_create()
+
+    def detect_and_compute(self, image):
+        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+        keypoints, descriptors = self.sift.detectAndCompute(gray, None)
+        return keypoints, descriptors
+
+
+# ==========================================================
+# 3. Клас для співставлення ознак
+# ==========================================================
+class FeatureMatcher:
+    def __init__(self):
+        self.matcher = cv2.BFMatcher()
+
+    def match(self, desc1, desc2, ratio=0.75):
+        if desc1 is None or desc2 is None:
+            return []
+
+        knn_matches = self.matcher.knnMatch(desc1, desc2, k=2)
+
+        good_matches = []
+        for m, n in knn_matches:
+            if m.distance < ratio * n.distance:
+                good_matches.append(m)
+
+        return good_matches
+
+
+# ==========================================================
+# 4. Клас для оцінки перетворення (RANSAC)
+# ==========================================================
+class TransformEstimator:
+    def estimate_affine(self, kp1, kp2, matches, ransac_thresh=5.0):
+        if len(matches) < 3:
+            return None, None
+
+        src_pts = np.float32([kp1[m.queryIdx].pt for m in matches]).reshape(-1, 1, 2)
+        dst_pts = np.float32([kp2[m.trainIdx].pt for m in matches]).reshape(-1, 1, 2)
+
+        A, inliers = cv2.estimateAffinePartial2D(
+            src_pts,
+            dst_pts,
+            method=cv2.RANSAC,
+            ransacReprojThreshold=ransac_thresh
+        )
+
+        return A, inliers
+# ==========================================================
+# 5. Клас для склеювання панорами
+# ==========================================================
+class PanoramaBlender:
+    def warp_and_blend_affine(self, base_img, new_img, A):
+        h1, w1 = base_img.shape[:2]
+        h2, w2 = new_img.shape[:2]
+
+        corners_base = np.float32([
+            [0, 0],
+            [0, h1],
+            [w1, h1],
+            [w1, 0]
+        ]).reshape(-1, 1, 2)
+
+        corners_new = np.float32([
+            [0, 0],
+            [0, h2],
+            [w2, h2],
+            [w2, 0]
+        ]).reshape(-1, 1, 2)
+
+        warped_corners_new = cv2.transform(corners_new, A)
+        all_corners = np.concatenate((corners_base, warped_corners_new), axis=0)
+
+        [xmin, ymin] = np.int32(all_corners.min(axis=0).ravel() - 0.5)
+        [xmax, ymax] = np.int32(all_corners.max(axis=0).ravel() + 0.5)
+
+        tx, ty = -xmin, -ymin
+        out_w, out_h = xmax - xmin, ymax - ymin
+
+        # Зсув афінного перетворення
+        A_shifted = A.copy().astype(np.float32)
+        A_shifted[:, 2] += [tx, ty]
+
+        # Нове зображення після warp
+        warped_new = cv2.warpAffine(new_img, A_shifted, (out_w, out_h))
+
+        # Полотно для базового зображення
+        base_canvas = np.zeros((out_h, out_w, 3), dtype=np.uint8)
+        base_canvas[ty:ty+h1, tx:tx+w1] = base_img
+
+        # Маски
+        mask_base = (base_canvas.sum(axis=2) > 0).astype(np.uint8)
+        mask_new = (warped_new.sum(axis=2) > 0).astype(np.uint8)
+
+        overlap = (mask_base & mask_new).astype(np.uint8)
+
+        # Якщо перекриття нема — просто об'єднати
+        if overlap.sum() == 0:
+            result = base_canvas.copy()
+            result[mask_new > 0] = warped_new[mask_new > 0]
+            return result
+
+        # Межі зони перекриття
+        ys, xs = np.where(overlap > 0)
+        x_min, x_max = xs.min(), xs.max()
+
+        # Feather weights
+        alpha = np.zeros((out_h, out_w), dtype=np.float32)
+
+        if x_max == x_min:
+            alpha[:, :] = 0.5
+        else:
+            for x in range(x_min, x_max + 1):
+                alpha[:, x] = (x - x_min) / (x_max - x_min)
+
+        alpha_3 = np.dstack([alpha, alpha, alpha])
+
+        # Початковий результат
+        result = np.zeros((out_h, out_w, 3), dtype=np.float32)
+
+        # Де тільки base
+        only_base = (mask_base == 1) & (mask_new == 0)
+        # Де тільки new
+        only_new = (mask_base == 0) & (mask_new == 1)
+        # Де overlap
+        both = (mask_base == 1) & (mask_new == 1)
+
+        result[only_base] = base_canvas[only_base].astype(np.float32)
+        result[only_new] = warped_new[only_new].astype(np.float32)
+
+        # Плавне змішування в overlap
+        result[both] = (
+            base_canvas[both].astype(np.float32) * (1 - alpha_3[both]) +
+            warped_new[both].astype(np.float32) * alpha_3[both]
+        )
+
+        result = np.clip(result, 0, 255).astype(np.uint8)
+
+        return result
+
+# ==========================================================
+# 6. Основний клас панорамного зшивання
+# ==========================================================
+class PanoramaStitcher:
+    def __init__(self):
+        self.loader = ImageLoader()
+        self.extractor = FeatureExtractor()
+        self.matcher = FeatureMatcher()
+        self.estimator = TransformEstimator()
+        self.blender = PanoramaBlender()
+
+    def show_image(self, image, title="Зображення"):
+        plt.figure(figsize=(10, 6))
+        plt.imshow(image)
+        plt.title(title)
+        plt.axis("off")
+        plt.show()
+
+    def show_matches(self, img1, kp1, img2, kp2, matches, max_matches=50):
+        matched_img = cv2.drawMatches(
+            cv2.cvtColor(img1, cv2.COLOR_RGB2BGR), kp1,
+            cv2.cvtColor(img2, cv2.COLOR_RGB2BGR), kp2,
+            matches[:max_matches], None,
+            flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS
+        )
+
+        matched_img = cv2.cvtColor(matched_img, cv2.COLOR_BGR2RGB)
+
+        plt.figure(figsize=(16, 8))
+        plt.imshow(matched_img)
+        plt.title("Співставлення локальних ознак")
+        plt.axis("off")
+        plt.show()
+
+    def stitch_pair(self, img_left, img_right, show_matches=False):
+        kp_left, desc_left = self.extractor.detect_and_compute(img_left)
+        kp_right, desc_right = self.extractor.detect_and_compute(img_right)
+
+        good_matches = self.matcher.match(desc_right, desc_left)
+
+        print(f"Кількість хороших співпадінь: {len(good_matches)}")
+
+        if len(good_matches) < 3:
+            raise ValueError("Недостатньо точок для оцінки афінного перетворення.")
+
+        if show_matches:
+            self.show_matches(img_right, kp_right, img_left, kp_left, good_matches)
+
+        A, mask = self.estimator.estimate_affine(kp_right, kp_left, good_matches)
+
+        if A is None:
+            raise ValueError("Не вдалося оцінити перетворення методом RANSAC.")
+
+        panorama = self.blender.warp_and_blend_affine(img_left, img_right, A)
+        return panorama
+    def stitch_multiple(self, images, show_steps=True, show_matches=False):
+        if len(images) < 2:
+            raise ValueError("Потрібно щонайменше 2 зображення.")
+
+        panorama = images[0]
+
+        for i in range(1, len(images)):
+            print("=" * 50)
+            print(f"Склеювання зображення {i} з поточною панорамою...")
+            panorama = self.stitch_pair(panorama, images[i], show_matches=show_matches)
+
+            if show_steps:
+                self.show_image(panorama, title=f"Панорама після кроку {i}")
+
+        return panorama
+
+    def run(self, show_steps=True, show_matches=False):
+        images, filenames = self.loader.upload_images()
+
+        if len(images) < 2:
+            print("Завантажте щонайменше 2 зображення.")
+            return None
+
+        print("Порядок зображень:")
+        for i, name in enumerate(filenames):
+            print(f"{i + 1}. {name}")
+
+        final_panorama = self.stitch_multiple(
+            images,
+            show_steps=show_steps,
+            show_matches=show_matches
+        )
+
+        print("=" * 50)
+        print("Побудова панорами завершена.")
+        self.show_image(final_panorama, title="Фінальна панорама")
+
+        return final_panorama
+
+stitcher = PanoramaStitcher()
+final_panorama = stitcher.run(show_steps=True, show_matches=False)
+
+result_bgr = cv2.cvtColor(final_panorama, cv2.COLOR_RGB2BGR)
+cv2.imwrite("panorama_result.jpg", result_bgr)
+
+from google.colab import files
+files.download("panorama_result.jpg")
